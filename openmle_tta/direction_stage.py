@@ -66,7 +66,7 @@ def _direction_plan(request: dict[str, Any], retrieval: ExperienceRetrieval | No
         raise DirectionPlannerError(
             "OPENMLE_TTA_PLANNER_PYTHON must point to the dedicated Qwen planner environment"
         )
-    worker = ROOT / "scripts" / "run_local_qwen_direction_planner.py"
+    worker = ROOT / "openmle_tta" / "run_local_qwen_direction_planner.py"
     timeout_seconds = int(os.environ.get("OPENMLE_TTA_PLANNER_TIMEOUT_SECONDS", "600"))
     with tempfile.TemporaryDirectory(prefix="openmle-tta-direction-plan-") as scratch:
         scratch_dir = Path(scratch)

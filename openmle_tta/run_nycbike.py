@@ -27,7 +27,7 @@ import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE_DRIVER = ROOT / "experiments" / "clean_openmle_chronos_early_tta" / "run_native_evo.py"
+BASE_DRIVER = ROOT / "openmle_tta" / "evo_adapter.py"
 CACHE = ROOT / "outputs" / "nycbike_train_deepseek_rollout_cache_v1" / "chronos2.npz"
 SELECTION = ROOT / "outputs" / "nycbike_tta_persistent_drift_selection_v3" / "selection.jsonl"
 GLOBAL_BOARD = ROOT / "outputs" / "planner_rsi_chain_20261121" / "global_experience_board.jsonl"
@@ -254,15 +254,13 @@ must not be replaced by realised weather. `/data/diagnostics.json` supplies
 pre-cutoff descriptive statistics only.
 
 `/data/annual_residual_ledger.npz` contains mature pre-cutoff frozen
-forecast/target pairs from earlier years with their real UTC origin times. To
-use annual recurrence, require agreement across multiple prior annual analogues
-and retain an identity fallback when that condition fails.
+forecast/target pairs from earlier years with their real UTC origin times. The ledger is historical evidence only.
 
-Validation labels, the triggered event's labels, and files outside
-/data,/work,/chronos2 are unavailable. Network access is unavailable. You may
+Validation target files, the triggered event's labels, and files outside
+/data,/work,/chronos2 are unavailable. The pre-cutoff history and residual ledger
+may overlap the historical validation period; its scores are exploratory. Network access is unavailable. You may
 use numpy, pandas, sklearn, or torch and may invent any causal method; there
-is no built-in algorithm template. Seek a materially robust out-of-sample
-gain, not a cosmetic offset. Return exactly eval_base.shape and no prose
+is no built-in algorithm template. Return exactly eval_base.shape and no prose
 outside the Python code block.
 
 Pre-outcome chain context: """ + summary
@@ -306,7 +304,7 @@ def run(args: argparse.Namespace) -> None:
     if args.planner == "on":
         # Planner is intentionally evidence-only. A no-evidence result is a
         # valid chain outcome and does not cause an invented direction.
-        stage = import_module(ROOT / "scripts" / "direction_stage.py", "direction_stage")
+        stage = import_module(ROOT / "openmle_tta" / "direction_stage.py", "direction_stage")
         planner = stage._direction_plan(request, None if args.kev == "off" else retrieval)
     else:
         planner = {"status": "disabled", "reason": "--planner off", "directions": []}
@@ -339,7 +337,9 @@ def run(args: argparse.Namespace) -> None:
     # The advertised limit covers Trigger/Kev/Planner/tool materialisation as
     # well as the native search, rather than quietly granting Evo another 20m.
     deadline = run_started + float(args.max_seconds)
-    remaining_seconds = max(5, int(deadline - time.monotonic()))
+    remaining_seconds = int(deadline - time.monotonic())
+    if remaining_seconds < 5:
+        raise TimeoutError("Time budget exhausted before native Evo search")
     task = TriggeredCausalTask(api=api, out=out, scale=payload["scale"], deadline=deadline, chain_context=chain_context,
         structured_panels=structured_panels, diagnostics=diagnostics,
         annual_ledger={"base": payload["annual_ledger_base"], "target": payload["annual_ledger_target"],
@@ -349,41 +349,16 @@ def run(args: argparse.Namespace) -> None:
             "selection_base", "selection_target", "selection_history", "validation_base", "validation_history",
             "validation_full_history", "validation_target", "final_base", "final_history", "final_full_history", "final_target")})
     state, task_info = task.prepare()
-    solver, solver_config = BASE.make_solver(api, task_info, out)
-    # No node, generation, per-generation, island-size, or token ceiling
-    # participates in termination.  Only the common 20-minute deadline may
-    # stop the search.  One individual per generation lets the native solver
-    # observe that deadline between every candidate rather than in batches.
-    unbounded = 2_147_483_647
-    solver_config.step_limit = unbounded
-    solver_config.num_generations = unbounded
-    solver_config.individuals_per_generation = 1
-    solver_config.max_island_size = unbounded
-    solver_config.max_debug_depth = unbounded
-    solver_config.max_debug_time = float(remaining_seconds)
-    for operator in solver_config.operators.values():
-        operator.llm.generation_kwargs.pop("max_tokens", None)
-        operator.llm.generation_kwargs["timeout"] = remaining_seconds
-    solver_config.max_wall_time_secs = float(remaining_seconds)
-    solver_config.time_limit_secs = remaining_seconds
-    Node, WorstMetricValue = api["Node"], api["WorstMetricValue"]
-    root = Node(code="", plan="root", analysis="", metric=WorstMetricValue(maximize=False), is_buggy=True)
-    root.absorb_exec_result(None); solver.journal.append(root)
-    baseline = Node(code=BASE.BASELINE_CODE, plan="Chronos-2 frozen warm start", parents=[root], operators_used=["warm_start"])
-    state, baseline_eval = task.step_task(state, BASE.BASELINE_CODE)
-    solver.parse_eval_result(baseline, baseline_eval); solver.journal.append(baseline)
     task.baseline_scores = task._score(payload["validation_base"], payload["validation_target"])
-    solver.state.current_step, solver.state.current_generation, solver.root_node = len(solver.journal), 1, root
-    solver.data_preview = "no data preview available"
+    solver, solver_config = BASE.make_solver(api, task_info, out, max_seconds=remaining_seconds)
     config = {"schema_version": "nycbike.trigger_kev_planner.native_openmle_evo.v1", "max_seconds": args.max_seconds,
-              "remaining_native_evo_seconds": remaining_seconds, "search_limits": {
-                  "node_limit": None, "generation_limit": None, "token_limit": None,
-                  "termination": "wall_clock_only"},
+              "remaining_native_evo_seconds": remaining_seconds,
+              "search_profile": "upstream air aevo naturebench",
               "event": event, "kev_mode": args.kev, "planner_mode": args.planner, "data_slices": payload["slices"],
               "channels": payload["channel_ids"].tolist(), "openmle_source": str(BASE.CLEAN),
               "openmle_source_modified": False, "sandbox": "bubblewrap/no-network/read-only-data"}
     (out / "run_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    print(json.dumps({"event": "native_evo_tree_search_started", "output": str(out), "baseline_validation_mae": baseline.metric.value}, indent=2), flush=True)
+    print(json.dumps({"event": "native_evo_tree_search_started", "output": str(out), "baseline_validation_mae": task.baseline_scores["mae"]}, indent=2), flush=True)
     state, best_code, best_node = solver(task, state)
     final = task.evaluate_final(best_code) if best_code else {"status": "no_valid_solution"}
     frozen_outer = task._score(payload["final_base"], payload["final_target"])

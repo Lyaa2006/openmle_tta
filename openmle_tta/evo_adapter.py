@@ -32,7 +32,7 @@ from typing import Any
 import numpy as np
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 CLEAN = ROOT / "vendor" / "OpenRSI-clean-71ae803" / "OpenMLE-Evo"
 AIRA_SRC = CLEAN / "third_party" / "aira-evo" / "src"
 CACHE = ROOT / "outputs" / "traffic_demand_zero_shot_cache_1d" / "NYCBIKE" / "chronos2.npz"
@@ -135,43 +135,9 @@ class CausalChronosTask:
         # No validation target, final base/history, or final target is written here during search.
 
     def prepare(self, **_: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-        description = """You are optimizing a causal multivariate forecasting sidecar for a frozen Chronos-2 forecaster.
-The warm-start program returns Chronos-2's issue-time forecast. Write exactly one Python code block defining:
-
-    def adapt(train_base, train_target, eval_base, train_history, eval_history):
-        ...
-        return prediction
-
-Inputs are float arrays. `train_base` / `train_target` are matched frozen-Chronos forecasts and revealed labels at
-historical origins before 2025-05-01. `train_history` is the preceding 168-hour all-200-station context for those
-same origins. `eval_base` is Chronos-2's forecast at later issue times; `eval_history` contains the 16 scored
-stations before their respective origins. The sandbox additionally exposes:
-
-* `/data/precutoff_full_history.npy`: hourly observed flows for all 200 stations, ending strictly before
-  2025-07-01.  Any fitted parameter (PCA, clustering, decoder, calibration) must use this file only.
-* `/data/validation_full_history.npy`: for each evaluation origin, its preceding 168 hours for all 200 stations.
-  These are causal encoder inputs only; do not fit or tune parameters across these rows.
-* `/data/precutoff_model_selection.npz`: an entirely pre-cutoff later historical block.  Use it only to choose
-  rank/regularization/gating among models fit on `train.npz`; do not fit final coefficients on its labels.
-
-The service has strong cross-station dependence. Scalar residual offset/scale corrections have repeatedly failed.
-Seek a structurally different, conservative causal method: for example a low-dimensional shared spatial state,
-clustered residual dynamics, a periodic multivariate component, or a safe gate/fusion.  You may use numpy,
-sklearn, or torch, but the full history is deliberately available so that a solution is not limited to the 16
-scored stations. The return must have exactly eval_base.shape.
-
-You may autonomously choose whether to retain the baseline, fit a small adapter, fine-tune a model, or use any
-causal algorithm available in numpy/pandas/sklearn/torch. A read-only Chronos-2 checkpoint is available at
-/chronos2 inside the sandbox. You must not use network access, files outside /data,/work,/chronos2, or any future
-labels. Do not print an explanation outside the Python code block."""
-        return {}, {self.api["TASK_DESCRIPTION"]: description, "lower_is_better": True,
-                                        "data_description": "A rolling historical forecast-label ledger is split before the fixed 2025-07-01 cutoff: "
-                                        "candidate-train ends 2025-05-01 and candidate-selection is May--June. All 200 stations are available through the cutoff. "
-                                        "The evaluator scores only 16 stations and withholds all validation labels. "
-                                        "Pre-cutoff PCA diagnostics: rank-8/16/32 capture substantial shared variation; "
-                                        "use them only as structural evidence, not as a claim of future gain.",
-                    "public_system_prompt": "Act autonomously. Seek real out-of-sample improvement, explore a new method family when scalar corrections fail, and preserve causal validity.",
-                    "public_user_prompt": "Return only executable Python defining adapt(...)."}
+        return {"solver_interpreter": None}, {self.api["TASK_DESCRIPTION"]: "Forecast adaptation task; see the task adapter.",
+                    "lower_is_better": True, "data_description": "",
+                    "public_system_prompt": "", "public_user_prompt": ""}
 
     def _sandbox(self, code: str, *, base: np.ndarray, history: np.ndarray, full_history: np.ndarray,
                  tag: str) -> tuple[np.ndarray | None, str, float, int | None, bool]:
@@ -256,50 +222,56 @@ labels. Do not print an explanation outside the Python code block."""
         return None
 
 
-def make_solver(api: dict[str, Any], task_info: dict[str, Any], out: Path) -> Any:
-    ClientConfig, GenericLLMConfig = api["ClientConfig"], api["GenericLLMConfig"]
-    JinjaPromptConfig, OperatorConfig = api["JinjaPromptConfig"], api["OperatorConfig"]
-    MemoryOpConfig, Config = api["MemoryOpConfig"], api["EvolutionarySolverConfig"]
+def make_solver(api: dict[str, Any], task_info: dict[str, Any], out: Path, *, max_seconds: int) -> Any:
+    """Compose upstream NatureBench Evo configuration with the TTA task contract.
+
+    Preserve upstream evolution parameters and operator guidance; replace only
+    benchmark-specific instructions that contradict this task's I/O or metric.
+    """
+    from hydra import compose, initialize_config_dir
+    from hydra.utils import instantiate
+    from omegaconf import OmegaConf
+
+    config_dir = AIRA_SRC / "dojo" / "configs"
+    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        full = compose(config_name="default_run", overrides=[
+            "solver=naturebench/evo", "interpreter=python", "task=mlebench/_default"])
+    profile = OmegaConf.load(CLEAN / "tts_search/configs/search/airaevo_naturebench.yaml")
+    OmegaConf.set_struct(full.solver, False)
+    del profile.runner.solver.final_submit  # Task-runner option, not a solver field.
+    cfg = OmegaConf.merge(full.solver, profile.runner.solver)
+    cfg.exp_name = "nycbike_tta"
+    cfg.checkpoint_path = str(out / "checkpoint")
+    cfg.data_preview = False  # This task has no native interpreter working directory.
+    cfg.execution_timeout = min(int(cfg.execution_timeout), max_seconds)
+    cfg.time_limit_secs = max_seconds
+    cfg.max_wall_time_secs = min(float(cfg.max_wall_time_secs), float(max_seconds))
+    cfg.max_debug_time = min(float(cfg.max_debug_time), float(max_seconds))
     endpoint = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-    # LiteLLM/OpenAI appends /chat/completions itself, whereas the project .env
-    # may hold the complete endpoint used by the lightweight adapter.
     if endpoint.endswith("/chat/completions"):
-        endpoint = endpoint[: -len("/chat/completions")]
-    client = ClientConfig(api="litellm", model_id=os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
-        base_url=endpoint, api_key=os.environ["DEEPSEEK_API_KEY"],
-        use_azure_client=False, provider="selfhosted")
-    common = "Return exactly one Python code block and no prose outside it."
-    draft = "{{task_description}}\n\n" + common
-    improve = "{{task_description}}\n\nPrevious code:\n{{prev_code}}\n\nEvaluator experience card:\n{{prev_terminal_output}}\n\nRelated experience cards:\n{{memory}}\n\nUse the measured deltas to abandon weak scalar families and improve it.\n" + common
-    cross = "{{task_description}}\n\nCandidate A:\n{{prev_code1}}\n\nCandidate B:\n{{prev_code2}}\n\nRelated experience cards:\n{{memory}}\n\nSynthesize a better causal implementation; preserve the mechanism associated with measured improvement.\n" + common
-    # The native debug operator deliberately has a different input contract
-    # from ``improve`` (prev_buggy_code/execution_output).  This adapter is
-    # external to the clean source tree and lets Evo repair an invalid child.
-    debug = "{{task_description}}\n\nBuggy candidate:\n{{prev_buggy_code}}\n\nSandbox feedback:\n{{execution_output}}\n\nFix the candidate so it obeys the array contract, then improve it if possible.\n" + common
-    def operator(template: str) -> Any:
-        prompt = JinjaPromptConfig(template=template, input_variables=[])
-        return OperatorConfig(llm=GenericLLMConfig(client=client, generation_kwargs={"temperature": 0.7, "max_tokens": 8192, "timeout": 90}),
-            system_message_prompt_template=JinjaPromptConfig(template="You are an autonomous ML engineer.", input_variables=[]),
-            init_user_message_prompt_template=prompt, user_message_prompt_template=prompt)
-    operators = {"draft": operator(draft), "improve": operator(improve), "crossover": operator(cross),
-                 "debug": operator(debug), "analyze": operator(draft)}
-    cfg = Config(step_limit=16, available_packages=["numpy", "pandas", "scikit-learn", "torch", "chronos"], operators=operators,
-        memory=MemoryOpConfig(memory_processor="simple_memory", memory_op_kwargs={"only_plans": False, "include_buggy_nodes": False}),
-        debug_memory=MemoryOpConfig(memory_processor="ancestral_memory", memory_op_kwargs={}), exp_name="chronos2_early_tta_native_evo",
-        # AIRA's optional HTML exporter assumes an externally configured
-        # logger output directory; journal.jsonl is the authoritative search
-        # trace for this standalone experiment.
-        execution_timeout=600, time_limit_secs=1200, export_search_results=False, checkpoint_path=str(out / "checkpoint"),
-        use_test_score=False, use_complexity=False, max_llm_call_retries=1, num_islands=1, max_island_size=16,
-        crossover_prob=0.4, migration_prob=0.0, initial_temp=0.8, final_temp=0.4, num_generations_till_migration=999,
-        num_generations_till_crossover=2, few_shot={"improve": 1, "crossover": 2}, num_generations=5,
-        individuals_per_generation=3, max_debug_time=600.0, max_debug_depth=2, fresh_draft_prob=0.25,
-        max_wall_time_secs=1200.0, data_preview=False, experience={"enabled": True,
-        "prompt_score_sanitization": {"enabled": False},
-        "parent_selection": {"enabled": True, "weights": {"score": 1.0, "delta": 0.4, "novelty": 0.25}},
-        "prompt_memory": {"enabled": True, "use_base_memory": True, "max_related_cards": 4,
-                          "improve": {"ancestor_k": 3, "sibling_k": 3},
-                          "crossover": {"ancestor_k": 2, "sibling_k": 2}}})
-    return api["Evolutionary"](cfg, task_info=task_info), cfg
-
-
+        endpoint = endpoint[:-len("/chat/completions")]
+    for name, op in cfg.operators.items():
+        op.llm.client.api = "litellm"
+        op.llm.client.model_id = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+        op.llm.client.base_url = endpoint
+        op.llm.client.api_key = os.environ["DEEPSEEK_API_KEY"]
+        op.llm.client.use_azure_client = False
+        op.llm.client.provider = "selfhosted"
+        op.llm.generation_kwargs.timeout = max_seconds
+        for key in ("system_message_prompt_template", "init_user_message_prompt_template", "user_message_prompt_template"):
+            if key not in op or op[key] is None:
+                continue
+            prompt = op[key]
+            text = prompt.template
+            lines = [line for line in text.splitlines() if not any(x in line for x in (
+                "For .loom files", "In these .loom files", "Read visible inputs from the DATA_DIR",
+                "Write every required output under the OUTPUT_DIR", "Read visible inputs from DATA_DIR",
+                "Write all required outputs under OUTPUT_DIR", "The host evaluator returns aggregate_improvement"))]
+            text = "\n".join(lines).replace("NatureBench scientific coding task", "time-series forecasting task")
+            text = text.replace("The score is aggregate_improvement, higher is better.", "The score is normalized MAE; lower is better.")
+            text = text.replace("The evaluator reports aggregate_improvement; higher is better.", "The evaluator reports normalized MAE; lower is better.")
+            text = text.replace("Optimize aggregate_improvement; higher is better.", "Optimize normalized MAE; lower is better.")
+            text = text.replace("The solution should read visible inputs from DATA_DIR, write all required\nartifacts under OUTPUT_DIR, and optimize aggregate_improvement.\nHigher aggregate_improvement is better; values above 0 beat the\npaper/SOTA baseline.", "The solution must follow the task interface. Lower normalized MAE is better.")
+            prompt.template = text
+    solver_config = instantiate(cfg)
+    return api["Evolutionary"](solver_config, task_info=task_info), solver_config

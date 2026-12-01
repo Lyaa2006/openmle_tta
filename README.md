@@ -1,33 +1,46 @@
-# OpenMLE TTA: Trigger → Kev → Planner → OpenMLE-Evo
+# OpenMLE TTA
 
-Research code for a causal time-series TTA workflow. The NYCBIKE replay passes trigger event evidence through the Experience Board / Kev retriever and direction planner into the **original OpenMLE-Evo evolutionary solver**. The vendored OpenMLE-Evo snapshot is from OpenRSI commit `71ae803a035d5e3b78c19fa49ed9f67d0550cbaa`; its licenses are under `vendor/OpenRSI-clean-71ae803`. The solver owns draft, improve, crossover, evaluation and search. The TTA wrapper provides a forecasting task and a bubblewrap sandbox.
+Research workflow for time-series test-time adaptation: `Trigger event → Kev / Experience Board → Planner → native OpenMLE-Evo → causal task evaluator`. This repository does not contain datasets, model weights, forecast caches, credentials or experiment results.
 
-## Current integration status
+## Repository layout
 
-The existing replay consumes precomputed Trigger event records; it does **not** run the independent `streaming_temporal_bert_trigger` model to generate those events. Records must be generated externally using information available at each cutoff; the old oracle-assisted research sampler is not included. The planner requires a configured local Qwen model and nonempty retrieved evidence; otherwise it returns `disabled` or `no_evidence`. Kev needs an external runtime and weights. The replay reads the Experience Board but does not write new experience cards. Outer shadow scoring is research evaluation, not automatic deployment. The proposed revealed-label-guided iteration and automatic Board writing are not implemented here.
+- `openmle_tta/`: NYCBIKE entry point (`run_nycbike.py`), native Evo task and solver adapter (`evo_adapter.py`), Planner adapter, and Kev/Qwen workers. This is the starting point for experiments.
+- `search_improve/openworld_tta/`: Experience Board retrieval, Planner contracts, and causal covariate support used by the entry point.
+- `streaming_temporal_bert_trigger/`: independent streaming Trigger model. It is not wired to the replay entry point yet.
+- `tta_template_tool/`: standalone TTA templates; not imported by the main workflow.
+- `benchmark/data/Traffic-Demand-Bench/eval_tsfm/`: dataset loader code only; the data is external.
+- `vendor/OpenRSI-clean-71ae803/`: OpenMLE-Evo snapshot from commit `71ae803a035d5e3b78c19fa49ed9f67d0550cbaa`, including the upstream AIRA-Evo engine and its licenses.
+- `tests/`: integration checks for our adapter.
 
-`tta_template_tool/` is an independent toolkit and is not called by the main workflow. Some templates fit sidecar models; inspect their contracts before use.
+## Native Evo and TTA adapter
 
-## External inputs and setup
+The adapter loads the upstream NatureBench Evo operator templates and search profile. Search guidance and evolutionary parameters remain upstream defaults. It replaces benchmark-specific paths and score-direction wording that conflict with our task: the generated program must implement `adapt(...)`, and the evaluator minimizes normalized MAE. It injects the task contract, pre-outcome Trigger/Kev/Planner context, and evaluator feedback. The adapter also configures the API endpoint, disables the native data preview because this task does not expose an interpreter working directory, and bounds wall time, execution and debug time. The evaluator runs generated code in a networkless bubblewrap sandbox. The upstream source files are not edited. The current historical search window is retrospective: the pre-cutoff full-history and annual-ledger inputs can overlap its validation period. Its score is therefore not a strictly causal walk-forward estimate. The post-cutoff outer shadow remains separate from search.
 
-Python 3.11–3.12; Linux with bubblewrap and a working isolated Python environment for candidate execution. Install `vendor/OpenRSI-clean-71ae803/OpenMLE-Evo` and its `third_party/aira-evo` dependencies as described in their own documentation, plus numpy and pandas. A separate compatible environment is required for the local Kev worker and for the optional Qwen planner. Supply model weights, data, events, forecast caches and Experience Board yourself; none are distributed here.
+Current entry point reads precomputed Trigger events; it does not run the streaming Trigger model. Kev and Planner need separately configured model environments, and Planner returns `no_evidence` when retrieval is empty. The entry point reads the external Experience Board; it does not write new cards. Search repeatedly scores a historical development window, so its fitness is not independent confirmation. Outer shadow scoring is research evaluation, not automatic deployment. Revealed-label-guided iteration and automatic Board writing have not yet been implemented.
 
-Set `DEEPSEEK_API_KEY` in the environment; see the native solver configuration for provider settings. Set `OPENMLE_TTA_SANDBOX_ENV` to an environment containing candidate dependencies and `OPENMLE_TTA_CHRONOS_CHECKPOINT` to a local Chronos-2 directory. Set `TRAFFIC_DATASET_ROOT` to the parent directory containing `nycbike`; `benchmark/data/Traffic-Demand-Bench/eval_tsfm/data.py` specifies the required dataset layout. Configure Kev with `KEV_RUNTIME_PATH`, `KEV_CHECKPOINT_PATH`, `KEV_MODEL_CACHE` and `KEV_LOCAL_PYTHON`. Configure the planner with `OPENMLE_TTA_DIRECTION_PLANNER=local_qwen`, `OPENMLE_TTA_PLANNER_PYTHON` and `OPENMLE_TTA_PLANNER_MODEL_PATH`; additional settings are documented in `search_improve/openworld_tta/direction_planner.py`.
+## Run
 
-The events JSONL must have an `event` integer, `cutoff_index` into the frozen cache, `cutoff_time`, and `pre_outcome_drift_summary`. The cache NPZ must contain `starts`, `predictions`, and JSON `metadata` with `active_node_indices`. See the loader for exact shapes and historical-window requirements. Run with paths outside the repository:
+Use Linux, Python 3.11–3.12, bubblewrap, and the dependencies in `vendor/OpenRSI-clean-71ae803/OpenMLE-Evo` and `third_party/aira-evo`. Supply a compatible external Python sandbox environment, Chronos-2 checkpoint, NYCBIKE dataset, frozen forecast cache, causal event JSONL and Board. Configure credentials through environment variables, never committed files.
+
+- `DEEPSEEK_API_KEY`; optionally `DEEPSEEK_MODEL` and `DEEPSEEK_BASE_URL`.
+- `OPENMLE_TTA_SANDBOX_ENV` and `OPENMLE_TTA_CHRONOS_CHECKPOINT` for the candidate sandbox.
+- `TRAFFIC_DATASET_ROOT`: directory containing `nycbike`, using the layout required by `eval_tsfm/data.py`.
+- `KEV_RUNTIME_PATH`, `KEV_CHECKPOINT_PATH`, `KEV_MODEL_CACHE`, `KEV_LOCAL_PYTHON` for the local Kev worker.
+- `OPENMLE_TTA_DIRECTION_PLANNER=local_qwen`, `OPENMLE_TTA_PLANNER_PYTHON`, `OPENMLE_TTA_PLANNER_MODEL_PATH` for Planner; see `direction_planner.py` for further options.
+
+Events JSONL requires `event`, `cutoff_index`, `cutoff_time` and `pre_outcome_drift_summary`. The NPZ cache requires `starts`, `predictions` and JSON `metadata` with `active_node_indices`. See `load_payload` for the complete NYCBIKE-specific shape and history requirements. Use only event evidence available at the cutoff.
 
 ```sh
-python scripts/run_nycbike_openmle_evo_tta.py \
+python -m openmle_tta.run_nycbike \
   --selection /path/to/events.jsonl --event 1 \
   --cache /path/to/chronos2.npz --experience-board /path/to/board.jsonl \
   --output-dir /path/to/new-run --kev on --planner on
 ```
 
-The replay is specific to the original NYCBIKE/24-hour cache and dataset layout; it is not a general-purpose data adapter. Do not include final-test outcomes in event records or Board cards used for search. Generated candidates run without network, with evaluation targets held by the evaluator; this does not itself prove every input's provenance or provide an independent evaluation of repeated searches.
-
-## Development checks
+## Checks
 
 ```sh
+python -m unittest discover -s tests -v
+python -m openmle_tta.run_nycbike --help
 python -m pytest tta_template_tool/tests
-python scripts/run_nycbike_openmle_evo_tta.py --help
 ```

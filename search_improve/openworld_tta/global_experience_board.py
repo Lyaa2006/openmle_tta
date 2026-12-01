@@ -256,7 +256,7 @@ class GlobalExperienceBoard:
         liveness from the causal retrieval path.
         """
         root = Path(__file__).resolve().parents[2]
-        worker = root / "scripts" / "run_local_kev_retriever.py"
+        worker = root / "openmle_tta" / "run_local_kev_retriever.py"
         default_python = root / ".kev-worker-venv" / "bin" / "python"
         python = os.environ.get("KEV_LOCAL_PYTHON", str(default_python)).strip()
         if not Path(python).is_file():
