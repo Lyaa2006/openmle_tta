@@ -2,6 +2,8 @@
 
 Research workflow for time-series test-time adaptation: `Trigger event → Kev / Experience Board → Planner → native OpenMLE-Evo → causal task evaluator`. This repository does not contain datasets, model weights, forecast caches, credentials or experiment results.
 
+For a trigger-driven online adapter with revealed-label feedback and local publication, see [docs/online_tta.md](docs/online_tta.md).
+
 ## Repository layout
 
 - `openmle_tta/`: NYCBIKE entry point (`run_nycbike.py`), native Evo task and solver adapter (`evo_adapter.py`), Planner adapter, and Kev/Qwen workers. This is the starting point for experiments.

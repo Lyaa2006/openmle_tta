@@ -7,6 +7,20 @@ from unittest.mock import patch
 
 
 class NativeEvoConfigTest(unittest.TestCase):
+    def test_frozen_base_seeds_native_evo_tree(self):
+        from openmle_tta.evo_adapter import imports_from_clean_source, make_solver, BASELINE_CODE
+        from openmle_tta.online_tta import seed_solver
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'DEEPSEEK_API_KEY':'test-only', 'LOGGING_DIR':tmp,
+        }):
+            api=imports_from_clean_source();api['config_logger'](None)
+            solver,_=make_solver(api,{api['TASK_DESCRIPTION']:'test','lower_is_better':True},Path(tmp),max_seconds=120)
+            seed_solver(solver,api,BASELINE_CODE,{'metrics':{'mae':1.0},'per_window':[]})
+            self.assertEqual(len(solver.journal.nodes),2)
+            self.assertEqual(solver.journal.nodes[1].operators_used,['seed'])
+            self.assertEqual(solver.journal.nodes[1].metric.value,1.0)
+            solver._restore_solution_database_from_journal()
+
     def test_native_search_parameters_and_task_compatible_prompts(self):
         from openmle_tta.evo_adapter import imports_from_clean_source, make_solver
 
